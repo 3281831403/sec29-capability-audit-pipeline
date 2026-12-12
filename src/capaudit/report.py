@@ -1,9 +1,11 @@
 """Batch summary.
 
 Eleven fixed keys in the finished form: what was taken, what was refused and
-why, how many processes the batch touched, the four counters, the most often
-granted dangerous capabilities and a version.  The text form is the same
-document with sorted keys.
+why, how many processes the batch touched, the request/served counters, the
+memo hit/miss counters, the most often granted dangerous capabilities and a
+version.  The text form is the same document with sorted keys.  There is no
+clock or other time drifting column, so two builds of the same batch render
+byte for byte identical text.
 """
 
 from __future__ import annotations
@@ -12,9 +14,10 @@ import json
 
 
 def _busiest(index):
+    """Most frequently granted dangerous capabilities, busiest first."""
     counts = {}
     for record in index["records"]:
-        if record["high"] < 0:
+        if not record["high"]:
             continue
         key = record["cap"]
         counts[key] = counts.get(key, 0) + 1
@@ -29,7 +32,7 @@ def _processes(index):
 
 
 def build(state):
-    """Collect the counters for a batch."""
+    """Collect the counters for a batch; exactly the eleven fixed columns."""
     stats = state["stats"]
     store = state["memo"].stats()
     index = state["index"]
@@ -40,7 +43,7 @@ def build(state):
         "records": int(stats.get("accepted", 0)),
         "processes": _processes(index),
         "requests": int(stats.get("requests", 0)),
-        "elapsed_ms": round(__import__("time").time() % 1000.0, 6),
+        "served": int(stats.get("served", 0)),
         "memo_hits": int(store["hits"]),
         "memo_misses": int(store["misses"]),
         "top_caps": _busiest(index),
@@ -49,5 +52,5 @@ def build(state):
 
 
 def render(report):
-    """Render a summary as text."""
+    """Render a summary as deterministic text."""
     return json.dumps(report, indent=1, sort_keys=True)

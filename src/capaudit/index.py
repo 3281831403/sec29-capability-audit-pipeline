@@ -1,10 +1,17 @@
 """Process table over admitted holdings.
 
-A question spans every process and set, so the table keeps processes in the outer
-map and sets in the inner one, with the holding ids in arrival order.  The packed
-form keeps one flat list per holding: id, process slot, capability slot, set
-slot, stamp and the dangerous mark.  Inner lists are rebuilt from that list, so
-nothing is written twice.
+A question spans every process and set, so the table keeps processes in the
+outer map and sets in the inner one, with **every** holding id in arrival order
+under its slot: one process in one set can hold many distinct capabilities and
+several dangerous ones, and collapsing the slot to a single id would shrink both
+counts.
+
+The packed form is a compact, self-describing text frame: the sorted process
+vocabulary and one frame row per holding with ``process, capability, set,
+stamp, dangerous`` slot indices/values.  Capability and set slots index the
+frozen :data:`capaudit.CAPS` / :data:`capaudit.FLAGS` tuples, so no names are
+repeated.  Postings (the group maps) are rebuilt from the rows on load rather
+than stored twice; serializing a deserialized table restores the exact bytes.
 """
 
 from __future__ import annotations
@@ -13,16 +20,25 @@ import json
 
 from . import CAPS, FLAGS, Tally
 
-_MAGIC = "CA1"
+_MAGIC = "CA2"
 
 
 def build(records, tally=None):
-    """Group admitted holdings by process, then by set."""
+    """Group admitted holdings by process, then by set.
+
+    Each record is charged twice (once for being read, once for being filed);
+    the charge schedule is part of the stage's counted work.
+    """
     tally = Tally() if tally is None else tally
     groups = {}
     for record in records:
         tally.charge(1)
-        groups.setdefault(record["process"], {}).setdefault(record["flag"], [record["id"]])
+        process_map = groups.setdefault(record["process"], {})
+        slot = process_map.get(record["flag"])
+        if slot is None:
+            slot = []
+            process_map[record["flag"]] = slot
+        slot.append(record["id"])
         tally.charge(1)
     return {
         "records": list(records),
@@ -33,37 +49,33 @@ def build(records, tally=None):
 
 
 def serialize(index, tally=None):
-    """Write the table out as bytes."""
+    """Write the table out as compact, deterministic bytes."""
     tally = Tally() if tally is None else tally
-    names = index["keys"]
+    names = list(index["keys"])
     place = {name: position for position, name in enumerate(names)}
-    rows = []
+    frame_rows = []
+    cap_pos = {name: position for position, name in enumerate(CAPS)}
+    flag_pos = {name: position for position, name in enumerate(FLAGS)}
     for record in index["records"]:
         tally.charge(1)
-        rows.append(
-            [
-                record["id"],
+        frame_rows.append(
+            "%d,%d,%d,%d,%d"
+            % (
                 place[record["process"]],
-                CAPS.index(record["cap"]),
-                FLAGS.index(record["flag"]),
+                cap_pos[record["cap"]],
+                flag_pos[record["flag"]],
                 record["seq"],
                 record["high"],
-            ]
+            )
         )
-    packed = [
-        {"id": row[0], "process": row[1], "cap": row[2], "flag": row[3], "seq": row[4], "high": row[5]}
-        for row in rows
-    ]
     payload = {
         "m": _MAGIC,
-        "z": names,
-        "r": packed,
-        "g": {
-            name: {flag: list(ids) for flag, ids in sorted(flags.items())}
-            for name, flags in sorted(index["groups"].items())
-        },
+        "p": names,
+        "r": ";".join(frame_rows),
     }
-    return json.dumps(payload, indent=1, sort_keys=True).encode("utf-8")
+    return json.dumps(
+        payload, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
 
 
 def deserialize(data):
@@ -71,23 +83,25 @@ def deserialize(data):
     payload = json.loads(data.decode("utf-8"))
     if payload.get("m") != _MAGIC:
         raise ValueError("unknown table payload")
-    names = list(payload["z"])
+    names = list(payload["p"])
     records = []
     groups = {}
-    for packed in payload["r"]:
-        rid, process_slot, cap_slot, flag_slot, stamp, high = packed
-        process = names[process_slot]
-        records.append(
-            {
-                "id": int(rid),
+    frame = payload.get("r", "")
+    if frame:
+        for rid, cell in enumerate(frame.split(";")):
+            process_slot, cap_slot, flag_slot, stamp_text, high_text = cell.split(",")
+            process = names[int(process_slot)]
+            flag = FLAGS[int(flag_slot)]
+            record = {
+                "id": rid,
                 "process": process,
-                "cap": CAPS[cap_slot],
-                "flag": FLAGS[flag_slot],
-                "seq": int(stamp),
-                "high": int(high),
+                "cap": CAPS[int(cap_slot)],
+                "flag": flag,
+                "seq": int(stamp_text),
+                "high": int(high_text),
             }
-        )
-        groups.setdefault(process, {}).setdefault(FLAGS[flag_slot], []).append(int(rid))
+            records.append(record)
+            groups.setdefault(process, {}).setdefault(flag, []).append(rid)
     return {
         "records": records,
         "by_id": {record["id"]: record for record in records},
